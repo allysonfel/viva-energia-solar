@@ -27,16 +27,22 @@ const FALHOU = new Set(["failed", "refused", "three_ds_failed"]);
 const CARENCIA_MS = 4 * 60_000;
 const vistoPago = new Map<string, number>();
 
+// Pix criados antes da troca para o aviso novo (09/12/2026) não são creditados
+// automaticamente: os pagos nesse período (93 e 94) já receberam crédito à mão
+// pela operação e, por decisão do André, os registros antigos não são mexidos.
+// Sem este corte, a conferência creditaria de novo.
+const CORTE = new Date("2026-12-09T16:00:00Z");
+
 type Origem = "webhook" | "conferencia";
 
 // Devolve false se a SyncPay não respondeu (quem chamou tenta de novo depois).
 export async function processarPixSyncPay(identificador: string, origem: Origem): Promise<boolean> {
   if (!UUID.test(identificador)) return true;
   await ensureSchema();
-  const [p] = await sql<{ id: number; valor_centavos: number; status: string }[]>`
-    SELECT id, valor_centavos, status FROM pagamentos WHERE provedor = 'syncpay' AND provedor_id = ${identificador}`;
-  // Cobrança que não é nossa (outro produto da conta): nada a fazer.
-  if (!p) return true;
+  const [p] = await sql<{ id: number; valor_centavos: number; status: string; criado_em: Date }[]>`
+    SELECT id, valor_centavos, status, criado_em FROM pagamentos WHERE provedor = 'syncpay' AND provedor_id = ${identificador}`;
+  // Cobrança que não é nossa (outro produto da conta) ou anterior ao corte: nada a fazer.
+  if (!p || p.criado_em < CORTE) return true;
 
   let t;
   try {
@@ -98,7 +104,7 @@ export async function conferirPixPendentes(): Promise<void> {
     const pendentes = await sql<{ provedor_id: string }[]>`
       SELECT provedor_id FROM pagamentos
       WHERE provedor = 'syncpay' AND status = 'pendente' AND provedor_id IS NOT NULL
-        AND criado_em > now() - interval '7 days'
+        AND criado_em > now() - interval '7 days' AND criado_em >= ${CORTE}
         AND (criado_em > now() - interval '1 hour' OR ${rodadaLonga})
       ORDER BY id DESC LIMIT 40`;
     for (const { provedor_id } of pendentes) {
