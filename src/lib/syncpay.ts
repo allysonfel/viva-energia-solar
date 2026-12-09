@@ -7,7 +7,9 @@ import "server-only";
 const BASE = "https://api.syncpayments.com.br/api/partner/v1";
 const TIMEOUT = 15_000;
 
-export type StatusSyncPay = "pending" | "completed" | "failed" | "refunded" | "med";
+export type StatusSyncPay =
+  | "pending" | "completed" | "failed" | "refused" | "three_ds_failed"
+  | "refunding" | "refunded" | "chargeback" | "med";
 export type ClientePix = { nome: string; cpf: string | null; email: string; celular: string };
 
 // O token vale 1 h e pedir de novo antes da hora dá 429: guarda em memória e

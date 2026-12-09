@@ -1,68 +1,64 @@
-// Webhook da SyncPay (evento "cashin": Pix gerado ou com status mudado).
-// A SyncPay não assina com HMAC: manda o token do webhook em
-// "Authorization: Bearer <token>" (SYNCPAY_WEBHOOK_TOKEN). Mesmo com o token
-// certo, o corpo não é fonte da verdade: status e valor são consultados na
-// SyncPay pelo identificador e o crédito usa o valor do nosso banco.
-// Repetir o aviso não credita duas vezes (confirmarPagamento é idempotente).
-import { createHash, timingSafeEqual } from "crypto";
-import { sql, ensureSchema } from "@/lib/db";
-import { confirmarPagamento } from "@/lib/carteira";
-import { consultarTransacao } from "@/lib/syncpay";
-import { audit } from "@/lib/audit";
-import { brl } from "@/lib/format";
+// Webhook da SyncPay. Desde 12/2026 a SyncPay parou de entregar os avisos da
+// família antiga "cashin"; o aviso atual é a família "transaction"
+// (transaction.created / transaction.updated), assinada com HMAC-SHA256:
+//   X-SyncPay-Signature: t=<unix>,v1=<hex de HMAC("{t}.{corpo bruto}")>
+// com o token do webhook (SYNCPAY_WEBHOOK_SECRET), janela de 300 s.
+// O formato antigo (Authorization: Bearer SYNCPAY_WEBHOOK_TOKEN) segue aceito.
+// Mesmo autenticado, o corpo não é fonte da verdade: status e valor são
+// consultados na SyncPay (lib/pix-syncpay). Repetir o aviso não credita duas vezes.
+import { createHash, createHmac, timingSafeEqual } from "crypto";
+import { processarPixSyncPay } from "@/lib/pix-syncpay";
 
 export const dynamic = "force-dynamic";
 
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const JANELA_SEG = 300;
 const hash = (s: string) => createHash("sha256").update(s).digest();
+const iguais = (a: string, b: string) => timingSafeEqual(hash(a), hash(b));
 
-function autorizado(req: Request) {
-  const esperado = process.env.SYNCPAY_WEBHOOK_TOKEN?.trim();
-  if (!esperado) return false;
-  const recebido = (req.headers.get("authorization") ?? "").replace(/^Bearer\s+/i, "");
-  return timingSafeEqual(hash(recebido), hash(esperado));
+function assinaturaValida(cabecalho: string | null, corpo: string) {
+  const segredo = process.env.SYNCPAY_WEBHOOK_SECRET?.trim();
+  if (!segredo || !cabecalho) return false;
+  const partes = new Map(cabecalho.split(",").map((p) => {
+    const i = p.indexOf("=");
+    return [p.slice(0, i).trim(), p.slice(i + 1).trim()] as const;
+  }));
+  const t = partes.get("t") ?? "";
+  if (!/^\d{1,12}$/.test(t) || Math.abs(Date.now() / 1000 - Number(t)) > JANELA_SEG) return false;
+  const esperado = createHmac("sha256", segredo).update(`${t}.${corpo}`).digest("hex");
+  // Pode vir mais de um v1 (troca de segredo): basta um bater.
+  const recebidos = cabecalho.split(",").map((p) => p.trim()).filter((p) => p.startsWith("v1=")).map((p) => p.slice(3));
+  return recebidos.some((v) => iguais(v.toLowerCase(), esperado));
 }
 
+function tokenAntigoValido(req: Request) {
+  const esperado = process.env.SYNCPAY_WEBHOOK_TOKEN?.trim();
+  const auth = req.headers.get("authorization");
+  if (!esperado || !auth) return false;
+  return iguais(auth.replace(/^Bearer\s+/i, ""), esperado);
+}
+
+type Aviso = { transaction?: { reference_id?: unknown }; data?: { id?: unknown }; id?: unknown };
+
 export async function POST(req: Request) {
-  if (!autorizado(req)) return Response.json({ ok: false }, { status: 401 });
   const texto = await req.text();
   if (texto.length > 64_000) return Response.json({ ok: false }, { status: 413 });
-  let corpo: { data?: { id?: unknown }; id?: unknown } | null = null;
+  const assinado = req.headers.has("x-syncpay-signature");
+  const ok = assinado ? assinaturaValida(req.headers.get("x-syncpay-signature"), texto) : tokenAntigoValido(req);
+  if (!ok) {
+    // Sem dado do corpo no log: só o motivo, para achar falha de configuração.
+    console.warn(`[syncpay] webhook recusado (401): ${assinado ? "assinatura inválida ou fora da janela" : "token ausente ou errado"}`);
+    return Response.json({ ok: false }, { status: 401 });
+  }
+
+  let corpo: Aviso | null = null;
   try {
     corpo = JSON.parse(texto);
   } catch {
     return Response.json({ ok: false }, { status: 400 });
   }
-  // O aviso novo vem às vezes dentro de "data", às vezes direto.
-  const id = String((corpo?.data ?? corpo)?.id ?? "");
-  if (!UUID.test(id)) return Response.json({ ok: true });
-
-  await ensureSchema();
-  const [p] = await sql<{ id: number; motorista_id: number; valor_centavos: number; status: string }[]>`
-    SELECT id, motorista_id, valor_centavos, status FROM pagamentos WHERE provedor = 'syncpay' AND provedor_id = ${id}`;
-  // Cobrança que não é nossa (outro produto da conta): só confirma o recebimento.
-  if (!p) return Response.json({ ok: true });
-
-  let t;
-  try {
-    t = await consultarTransacao(id);
-  } catch (e) {
-    console.error("[syncpay] falha ao consultar transação:", e instanceof Error ? e.message : e);
-    return Response.json({ ok: false }, { status: 502 }); // a SyncPay tenta de novo
-  }
-
-  if (t.status === "completed") {
-    if (t.valorCentavos !== p.valor_centavos) {
-      await audit("syncpay", "pix_valor_divergente", "pagamento", p.id, `esperado ${brl(p.valor_centavos)}, recebido ${brl(t.valorCentavos)}`);
-    } else if (await confirmarPagamento(p.id)) {
-      await audit("syncpay", "pix_pago", "pagamento", p.id, brl(p.valor_centavos));
-    }
-  } else if (t.status === "failed") {
-    await sql`UPDATE pagamentos SET status = 'cancelado' WHERE id = ${p.id} AND status = 'pendente'`;
-  } else if (t.status === "refunded" || t.status === "med") {
-    // Estorno ou contestação (MED) depois do crédito: o saldo não é mexido
-    // sozinho; fica no registro para a operação decidir (ajuste no painel).
-    if (p.status === "pago") await audit("syncpay", t.status === "med" ? "pix_contestado" : "pix_estornado", "pagamento", p.id, brl(p.valor_centavos));
-  }
-  return Response.json({ ok: true });
+  // Família "transaction": transaction.reference_id. Antiga: data.id ou id.
+  const id = String(corpo?.transaction?.reference_id ?? (corpo?.data ?? corpo)?.id ?? "");
+  const processado = await processarPixSyncPay(id, "webhook");
+  // Se a SyncPay não respondeu à consulta, 502 faz ela tentar de novo.
+  return processado ? Response.json({ ok: true }) : Response.json({ ok: false }, { status: 502 });
 }

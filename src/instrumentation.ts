@@ -1,6 +1,7 @@
 // Sobe junto com o servidor: entrega a central OCPP ao server.mjs (que recebe
 // as conexões dos carregadores), liga os carregadores simulados e roda as
-// rotinas: ping nas conexões a cada 30 s e aviso de estação offline a cada minuto.
+// rotinas: ping nas conexões a cada 30 s, aviso de estação offline a cada
+// minuto e conferência dos Pix pendentes na SyncPay a cada 2 min.
 export async function register() {
   if (process.env.NEXT_RUNTIME !== "nodejs" || !process.env.DATABASE_URL) return;
   const { ensureSchema } = await import("./lib/db");
@@ -22,4 +23,7 @@ export async function register() {
   setInterval(() => {
     central.rotinaOffline().catch((err) => console.error("[rotina] erro", err instanceof Error ? err.message : err));
   }, 60_000).unref();
+  // Reserva do webhook da SyncPay: confere os Pix pendentes a cada 2 min.
+  const { conferirPixPendentes } = await import("./lib/pix-syncpay");
+  setInterval(() => void conferirPixPendentes(), 120_000).unref();
 }
