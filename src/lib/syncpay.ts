@@ -4,7 +4,8 @@
 // IP de saída cadastrado em "IPs Autorizados" (IP fixo do Railway).
 import "server-only";
 
-const BASE = "https://api.syncpayments.com.br/api/partner/v1";
+// SYNCPAY_API_URL só para teste local contra uma SyncPay falsa; em produção fica vazio.
+const BASE = (process.env.NODE_ENV !== "production" && process.env.SYNCPAY_API_URL?.trim()) || "https://api.syncpayments.com.br/api/partner/v1";
 const TIMEOUT = 15_000;
 
 export type StatusSyncPay =

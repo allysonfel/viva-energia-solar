@@ -2,20 +2,35 @@
 // periódica. A fonte da verdade é sempre a consulta na SyncPay pelo
 // identificador; o crédito usa o valor do nosso banco e só acontece uma vez
 // (confirmarPagamento só credita pagamento ainda "pendente").
+//
+// Incidente de 12/2026: a SyncPay parou de entregar os avisos e os Pix pagos
+// ficaram sem crédito por dias, sem ninguém saber. Por isso: (1) a conferência
+// credita sozinha o que o aviso não trouxe; (2) quando isso acontece, abre um
+// aviso no sino da equipe, que se fecha sozinho quando um aviso da SyncPay
+// voltar a confirmar um Pix.
 import "server-only";
 import { sql, ensureSchema } from "./db";
 import { confirmarPagamento } from "./carteira";
 import { consultarTransacao } from "./syncpay";
 import { audit } from "./audit";
+import { abrirAviso, resolverAviso } from "./avisos";
 import { brl } from "./format";
 
 export const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+export const AVISO_WEBHOOK = "syncpay_sem_aviso";
 
 // Status da SyncPay que encerram a cobrança sem pagamento.
 const FALHOU = new Set(["failed", "refused", "three_ds_failed"]);
 
+// Tempo que a conferência dá ao aviso da SyncPay antes de creditar por conta
+// própria (a SyncPay tenta de novo em 30, 60 e 120 s).
+const CARENCIA_MS = 4 * 60_000;
+const vistoPago = new Map<string, number>();
+
+type Origem = "webhook" | "conferencia";
+
 // Devolve false se a SyncPay não respondeu (quem chamou tenta de novo depois).
-export async function processarPixSyncPay(identificador: string, origem: "webhook" | "conferencia"): Promise<boolean> {
+export async function processarPixSyncPay(identificador: string, origem: Origem): Promise<boolean> {
   if (!UUID.test(identificador)) return true;
   await ensureSchema();
   const [p] = await sql<{ id: number; valor_centavos: number; status: string }[]>`
@@ -32,12 +47,30 @@ export async function processarPixSyncPay(identificador: string, origem: "webhoo
   }
 
   if (t.status === "completed") {
+    if (origem === "webhook") {
+      // O aviso está chegando: fecha o alerta, se houver.
+      vistoPago.delete(identificador);
+      await resolverAviso(AVISO_WEBHOOK, {});
+    } else if (p.status === "pendente") {
+      const primeiraVez = vistoPago.get(identificador) ?? Date.now();
+      vistoPago.set(identificador, primeiraVez);
+      if (Date.now() - primeiraVez < CARENCIA_MS) return true; // ainda dá tempo do aviso chegar
+    }
     if (t.valorCentavos !== p.valor_centavos) {
       if (p.status === "pendente") {
         await audit("syncpay", "pix_valor_divergente", "pagamento", p.id, `esperado ${brl(p.valor_centavos)}, recebido ${brl(t.valorCentavos)}`);
       }
     } else if (await confirmarPagamento(p.id)) {
+      vistoPago.delete(identificador);
       await audit("syncpay", "pix_pago", "pagamento", p.id, `${brl(p.valor_centavos)} (${origem})`);
+      if (origem === "conferencia") {
+        console.warn(`[syncpay] Pix do pagamento ${p.id} creditado pela conferência: o aviso da SyncPay não chegou`);
+        await abrirAviso(
+          AVISO_WEBHOOK, {},
+          "Aviso de Pix da SyncPay não está chegando",
+          `O Pix do pagamento #${p.id} foi creditado pela conferência automática (o crédito saiu certo, com alguns minutos de atraso). Avise a Logos para conferir o webhook na SyncPay.`,
+        );
+      }
     }
   } else if (FALHOU.has(t.status)) {
     await sql`UPDATE pagamentos SET status = 'cancelado' WHERE id = ${p.id} AND status = 'pendente'`;
@@ -52,26 +85,27 @@ export async function processarPixSyncPay(identificador: string, origem: "webhoo
   return true;
 }
 
-// Reserva para quando o aviso da SyncPay não chega: confere os Pix pendentes
-// das últimas 24 h. Os mais novos a cada rodada; os que passaram de 30 min,
-// no máximo a cada 10 min (a SyncPay não expira cobrança, o motorista pode
-// pagar o QR depois).
+// Reserva para quando o aviso da SyncPay não chega: confere os Pix pendentes.
+// Os da última hora a cada rodada (2 min); os de até 7 dias, a cada ~10 min
+// (a SyncPay não expira cobrança, o motorista pode pagar o QR depois).
 let rodando = false;
 export async function conferirPixPendentes(): Promise<void> {
   if (rodando || !process.env.SYNCPAY_CLIENT_ID?.trim()) return;
   rodando = true;
   try {
     await ensureSchema();
-    const minuto = new Date().getMinutes();
+    const rodadaLonga = new Date().getMinutes() % 10 < 2;
     const pendentes = await sql<{ provedor_id: string }[]>`
       SELECT provedor_id FROM pagamentos
       WHERE provedor = 'syncpay' AND status = 'pendente' AND provedor_id IS NOT NULL
-        AND criado_em > now() - interval '24 hours'
-        AND (criado_em > now() - interval '30 minutes' OR ${minuto % 10 < 2})
-      ORDER BY id DESC LIMIT 30`;
+        AND criado_em > now() - interval '7 days'
+        AND (criado_em > now() - interval '1 hour' OR ${rodadaLonga})
+      ORDER BY id DESC LIMIT 40`;
     for (const { provedor_id } of pendentes) {
       await processarPixSyncPay(provedor_id, "conferencia");
     }
+    // Memória da carência não cresce sem fim.
+    for (const [id, quando] of vistoPago) if (Date.now() - quando > 24 * 3600_000) vistoPago.delete(id);
   } catch (e) {
     console.error("[syncpay] conferência dos pendentes:", e instanceof Error ? e.message : e);
   } finally {
